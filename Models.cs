@@ -65,6 +65,50 @@ public sealed record BuildInfo(string ProjectId, string Version, string BuildId,
     string GitCommitSha, string FileName, long SizeBytes, string Sha256,
     DateTimeOffset UploadedUtc);
 
+public sealed class AutoBuildOptions
+{
+    public bool Enabled { get; set; } = true;
+    public string ProjectId { get; set; } = "vanishing-mansion-epic-jungle";
+    public string RepoPath { get; set; } = "~/unity/vanishing-mansion-epic-jungle";
+    public string RemoteName { get; set; } = "origin";
+    public string Branch { get; set; } = "master";
+    public string TagPrefix { get; set; } = "v";
+    public int PollIntervalSeconds { get; set; } = 120;
+    public string UnityEditorPath { get; set; } = "";
+    public string BuildTarget { get; set; } = "Win64";
+
+    public string ResolveRepoPath()
+    {
+        if (RepoPath.StartsWith("~/", StringComparison.Ordinal) || RepoPath.StartsWith("~\\", StringComparison.Ordinal))
+            return Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), RepoPath[2..]));
+        return Path.GetFullPath(RepoPath);
+    }
+}
+
+public sealed record AutoBuildRun(
+    string Tag,
+    string CommitSha,
+    string Status,
+    DateTimeOffset StartedUtc,
+    DateTimeOffset? FinishedUtc,
+    string? BuildId,
+    string? Error);
+
+public sealed record AutoBuildStatus(
+    bool Enabled,
+    string State,
+    string ProjectId,
+    string RepoPath,
+    string Branch,
+    string TagPrefix,
+    int PollIntervalSeconds,
+    DateTimeOffset? LastCheckedUtc,
+    string? LatestRemoteTag,
+    string? LatestRemoteCommit,
+    string? ActiveStep,
+    string? LastError,
+    AutoBuildRun[] RecentRuns);
+
 public sealed class ApiException(int status, string code, string message) : Exception(message)
 {
     public int Status { get; } = status;

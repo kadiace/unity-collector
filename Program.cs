@@ -21,7 +21,11 @@ builder.Services.Configure<FormOptions>(form =>
 });
 builder.Services.ConfigureHttpJsonOptions(json => json.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
 builder.Services.AddSingleton(options);
+var autoBuildOptions = builder.Configuration.GetSection("AutoBuild").Get<AutoBuildOptions>() ?? new();
+builder.Services.AddSingleton(autoBuildOptions);
 builder.Services.AddSingleton<FileStore>();
+builder.Services.AddSingleton<AutoBuildService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<AutoBuildService>());
 builder.Services.AddRateLimiter(limiter =>
 {
     limiter.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
@@ -210,6 +214,27 @@ app.MapGet("/api/v1/sessions/{id}/export", async (string id, HttpRequest request
     }, "application/x-ndjson", $"{id}.ndjson");
 });
 
+app.MapGet("/api/v1/autobuild/status", (AutoBuildService autoBuild) => Results.Ok(autoBuild.GetStatus()));
+app.MapPost("/api/v1/autobuild/sync", (HttpRequest request, AutoBuildService autoBuild) =>
+{
+    var force = string.Equals(request.Query["force"].ToString(), "true", StringComparison.OrdinalIgnoreCase);
+    var started = autoBuild.TriggerSync(force);
+    return Results.Accepted(value: new { started, status = autoBuild.GetStatus() });
+});
+app.MapGet("/api/v1/dashboard/layout", async (HttpRequest request, FileStore store, CancellationToken cancellation) =>
+{
+    var project = QueryId(request, "project_id")!;
+    var layout = await store.ReadLayoutAsync(project, cancellation);
+    return Results.Ok(new { project_id = project, layout });
+});
+app.MapPut("/api/v1/dashboard/layout", async (HttpRequest request, FileStore store, CancellationToken cancellation) =>
+{
+    var project = QueryId(request, "project_id")!;
+    using var document = await JsonDocument.ParseAsync(request.Body, cancellationToken: cancellation);
+    await store.SaveLayoutAsync(project, document.RootElement.Clone(), cancellation);
+    return Results.Ok(new { project_id = project, saved = true });
+});
+
 app.Run();
 
 static async Task Error(HttpContext context, int status, string code, string message)
@@ -313,6 +338,7 @@ sealed class SessionSummary(string sessionId, string projectId, DateTimeOffset t
     public string SessionId { get; } = sessionId;
     public string ProjectId { get; } = projectId;
     public HashSet<string> BuildIds { get; } = new(StringComparer.Ordinal);
+    public HashSet<string> Versions { get; } = new(StringComparer.Ordinal);
     public HashSet<string> ClientIds { get; } = new(StringComparer.Ordinal);
     public DateTimeOffset FirstTimestampUtc { get; private set; } = timestamp;
     public DateTimeOffset LastTimestampUtc { get; private set; } = timestamp;
@@ -322,6 +348,7 @@ sealed class SessionSummary(string sessionId, string projectId, DateTimeOffset t
     public void Add(LogRecord log)
     {
         BuildIds.Add(log.BuildId);
+        Versions.Add(log.Version);
         ClientIds.Add(log.ClientId);
         if (log.TimestampUtc < FirstTimestampUtc) FirstTimestampUtc = log.TimestampUtc;
         if (log.TimestampUtc > LastTimestampUtc) LastTimestampUtc = log.TimestampUtc;

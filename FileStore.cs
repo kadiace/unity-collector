@@ -172,6 +172,29 @@ public sealed class FileStore : IDisposable
         }
     }
 
+    public async Task SaveBuildFromFileAsync(BuildInfo info, string stagingZipPath, CancellationToken cancellation)
+    {
+        var temporary = Path.Combine(root, "staging", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temporary);
+        await writer.WaitAsync(cancellation);
+        try
+        {
+            var manifest = JsonSerializer.SerializeToUtf8Bytes(info, Contract.Json);
+            CheckQuota(info.SizeBytes + manifest.LongLength);
+            File.Move(stagingZipPath, Path.Combine(temporary, "build.zip"));
+            await Write(Path.Combine(temporary, "manifest.json"), info, cancellation);
+            var destination = BuildDirectory(info);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            Directory.Move(temporary, destination);
+            storedBytes += info.SizeBytes + manifest.LongLength;
+        }
+        finally
+        {
+            try { if (Directory.Exists(temporary)) Directory.Delete(temporary, true); }
+            finally { writer.Release(); }
+        }
+    }
+
     public async IAsyncEnumerable<Batch> Batches(string? project, [EnumeratorCancellation] CancellationToken cancellation)
     {
         var pattern = project is null ? "*.json" : Hash(project) + "-*.json";
@@ -212,10 +235,44 @@ public sealed class FileStore : IDisposable
             ?? throw new ApiException(404, "build_not_found", "Build not found.");
     }
 
+    public string DataRoot => root;
+
     public string Artifact(BuildInfo build)
     {
         var path = Path.Combine(BuildDirectory(build), "build.zip");
         return File.Exists(path) ? path : Path.Combine(root, "builds", Key(build.ProjectId, build.BuildId), "artifact");
+    }
+
+    public async Task<JsonElement?> ReadLayoutAsync(string project, CancellationToken cancellation)
+    {
+        var path = Path.Combine(root, $"dashboard-layout-{Segment(project)}.json");
+        if (!File.Exists(path)) return null;
+        await using var stream = File.OpenRead(path);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellation);
+        return document.RootElement.Clone();
+    }
+
+    public async Task SaveLayoutAsync(string project, JsonElement layout, CancellationToken cancellation)
+    {
+        var target = Path.Combine(root, $"dashboard-layout-{Segment(project)}.json");
+        var staging = Path.Combine(root, "staging", $"{Guid.NewGuid():N}.json");
+        await writer.WaitAsync(cancellation);
+        try
+        {
+            await using (var stream = new FileStream(staging, FileMode.CreateNew, FileAccess.Write,
+                FileShare.None, 65536, FileOptions.Asynchronous))
+            {
+                await JsonSerializer.SerializeAsync(stream, layout, cancellationToken: cancellation);
+                await stream.FlushAsync(cancellation);
+                stream.Flush(true);
+            }
+            File.Move(staging, target, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(staging)) File.Delete(staging);
+            writer.Release();
+        }
     }
 
     private static async Task<T> Read<T>(string path, CancellationToken cancellation)
