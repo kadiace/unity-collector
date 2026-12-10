@@ -151,9 +151,11 @@ public sealed class AutoBuildService(
         var shortSha = commitSha.Length >= 8 ? commitSha[..8] : commitSha;
         var sanitizedTag = new string(tag.Select(ch => char.IsAsciiLetterOrDigit(ch) || ch is '.' or '_' or '-' ? ch : '-').ToArray());
         var buildId = $"{sanitizedTag}-{shortSha}-{started:yyyyMMddHHmmss}";
-        var worktreeDir = Path.Combine(store.DataRoot, "worktrees", buildId);
-        var buildOutputDir = Path.Combine(store.DataRoot, "staging", $"out-{buildId}");
-        var stagingZip = Path.Combine(store.DataRoot, "staging", $"{buildId}.zip");
+        var shortId = Guid.NewGuid().ToString("N")[..8];
+        var scratchRoot = Path.Combine(Path.GetTempPath(), "uc-ab");
+        var worktreeDir = Path.Combine(scratchRoot, $"wt-{shortId}");
+        var buildOutputDir = Path.Combine(scratchRoot, $"out-{shortId}");
+        var stagingZip = Path.Combine(scratchRoot, $"{buildId}.zip");
         var logFile = Path.Combine(store.DataRoot, "staging", $"unity-{buildId}.log");
 
         var run = new AutoBuildRun(tag, commitSha, "building", started, null, buildId, null);
@@ -162,8 +164,9 @@ public sealed class AutoBuildService(
         try
         {
             SetState("building", $"Creating worktree for {tag} ({shortSha})...", null);
-            Directory.CreateDirectory(Path.GetDirectoryName(worktreeDir)!);
-            await RunProcessAsync("git", ["worktree", "add", "--detach", worktreeDir, commitSha], repoPath, cancellation);
+            Directory.CreateDirectory(scratchRoot);
+            Directory.CreateDirectory(Path.GetDirectoryName(logFile)!);
+            await RunProcessAsync("git", ["-c", "core.longpaths=true", "worktree", "add", "--detach", worktreeDir, commitSha], repoPath, cancellation);
 
             StampBundleVersion(worktreeDir, tag);
 
@@ -229,11 +232,21 @@ public sealed class AutoBuildService(
             try
             {
                 if (Directory.Exists(worktreeDir))
-                    await RunProcessAsync("git", ["worktree", "remove", "--force", worktreeDir], repoPath, CancellationToken.None);
+                    await RunProcessAsync("git", ["-c", "core.longpaths=true", "worktree", "remove", "--force", worktreeDir], repoPath, CancellationToken.None);
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Failed to remove worktree {Worktree}", worktreeDir);
+                logger.LogWarning(ex, "git worktree remove failed for {Worktree}; falling back to direct delete + prune", worktreeDir);
+                try
+                {
+                    if (Directory.Exists(worktreeDir))
+                        Directory.Delete(worktreeDir, recursive: true);
+                    await RunProcessAsync("git", ["worktree", "prune"], repoPath, CancellationToken.None);
+                }
+                catch (Exception fallbackEx)
+                {
+                    logger.LogWarning(fallbackEx, "Fallback cleanup failed for worktree {Worktree}", worktreeDir);
+                }
             }
 
             try { if (Directory.Exists(buildOutputDir)) Directory.Delete(buildOutputDir, true); } catch { }
