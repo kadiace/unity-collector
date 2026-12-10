@@ -165,12 +165,14 @@ public sealed class AutoBuildService(
             Directory.CreateDirectory(Path.GetDirectoryName(worktreeDir)!);
             await RunProcessAsync("git", ["worktree", "add", "--detach", worktreeDir, commitSha], repoPath, cancellation);
 
+            StampBundleVersion(worktreeDir, tag);
+
             var unityExe = ResolveUnityEditorPath(worktreeDir);
             if (unityExe is null || !File.Exists(unityExe))
                 throw new InvalidOperationException($"Unity Editor executable not found. Configure AutoBuild:UnityEditorPath in appsettings.json.");
 
             Directory.CreateDirectory(buildOutputDir);
-            var exePath = Path.Combine(buildOutputDir, $"{options.ProjectId}.exe");
+            var exePath = Path.Combine(buildOutputDir, "TheyTookNothing.exe");
 
             SetState("building", $"Building {tag} with Unity ({options.BuildTarget})...", null);
             await RunProcessAsync(
@@ -236,6 +238,23 @@ public sealed class AutoBuildService(
 
             try { if (Directory.Exists(buildOutputDir)) Directory.Delete(buildOutputDir, true); } catch { }
             try { if (File.Exists(stagingZip)) File.Delete(stagingZip); } catch { }
+        }
+    }
+
+    private static void StampBundleVersion(string projectPath, string version)
+    {
+        var settingsPath = Path.Combine(projectPath, "ProjectSettings", "ProjectSettings.asset");
+        if (!File.Exists(settingsPath)) return;
+        var lines = File.ReadAllLines(settingsPath);
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].TrimStart().StartsWith("bundleVersion:", StringComparison.Ordinal))
+            {
+                var indent = lines[i][..lines[i].IndexOf("bundleVersion:", StringComparison.Ordinal)];
+                lines[i] = $"{indent}bundleVersion: {version}";
+                File.WriteAllLines(settingsPath, lines);
+                return;
+            }
         }
     }
 
