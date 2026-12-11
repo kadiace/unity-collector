@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 
 namespace UnityCollector;
 
@@ -30,6 +31,7 @@ public sealed class AutoBuildService(
                 options.ProjectId,
                 options.ResolveRepoPath(),
                 options.Branch,
+                options.DevelopBranch,
                 options.TagPrefix,
                 options.PollIntervalSeconds,
                 lastCheckedUtc,
@@ -46,6 +48,92 @@ public sealed class AutoBuildService(
         if (syncLock.CurrentCount == 0) return false;
         _ = Task.Run(() => RunSyncAsync(forceRebuild, CancellationToken.None));
         return true;
+    }
+
+    public bool TriggerDevelopBuild(string commitSha)
+    {
+        if (string.IsNullOrWhiteSpace(commitSha) || !Regex.IsMatch(commitSha.Trim(), "^[0-9a-fA-F]{7,40}$"))
+            throw new ApiException(400, "invalid_commit_sha", "commit_sha must be a 7-40 character hexadecimal Git commit hash.");
+        if (syncLock.CurrentCount == 0) return false;
+        var trimmed = commitSha.Trim();
+        _ = Task.Run(() => RunDevelopBuildAsync(trimmed, CancellationToken.None));
+        return true;
+    }
+
+    public async Task<DevelopCommit[]> GetDevelopCommitsAsync(int limit, bool refresh, CancellationToken cancellation)
+    {
+        var repoPath = options.ResolveRepoPath();
+        if (!Directory.Exists(repoPath))
+            throw new ApiException(404, "repo_not_found", $"Repository path not found: {repoPath}");
+
+        var remoteRef = $"{options.RemoteName}/{options.DevelopBranch}";
+        if (refresh)
+        {
+            await RunProcessAsync("git", ["fetch", options.RemoteName, options.DevelopBranch, "--prune"], repoPath, cancellation);
+        }
+        else
+        {
+            try
+            {
+                await RunProcessAsync("git", ["rev-parse", "--verify", remoteRef], repoPath, cancellation);
+            }
+            catch
+            {
+                await RunProcessAsync("git", ["fetch", options.RemoteName, options.DevelopBranch, "--prune"], repoPath, cancellation);
+            }
+        }
+
+        var clampedLimit = Math.Clamp(limit, 1, 100);
+        var output = await RunProcessAsync(
+            "git",
+            ["log", remoteRef, "-n", clampedLimit.ToString(), "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s"],
+            repoPath,
+            cancellation);
+
+        var commits = new List<DevelopCommit>();
+        foreach (var line in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = line.Split('\x1f');
+            if (parts.Length < 6) continue;
+            var sha = parts[0].Trim();
+            var shortSha = parts[1].Trim();
+            var authorName = parts[2].Trim();
+            var authorEmail = parts[3].Trim();
+            var authoredRaw = parts[4].Trim();
+            var message = parts[5].Trim();
+            if (!DateTimeOffset.TryParse(authoredRaw, out var authoredUtc))
+                authoredUtc = DateTimeOffset.UtcNow;
+
+            commits.Add(new DevelopCommit(
+                sha,
+                shortSha,
+                message,
+                authorName,
+                authorEmail,
+                ResolveAvatarUrl(authorName, authorEmail),
+                authoredUtc.ToUniversalTime()));
+        }
+
+        return [.. commits];
+    }
+
+    private static string? ResolveAvatarUrl(string authorName, string authorEmail)
+    {
+        if (!string.IsNullOrWhiteSpace(authorEmail))
+        {
+            var noreplyMatch = Regex.Match(authorEmail, @"^(?:(?<id>\d+)\+)?(?<login>[^@]+)@users\.noreply\.github\.com$", RegexOptions.IgnoreCase);
+            if (noreplyMatch.Success)
+            {
+                if (noreplyMatch.Groups["id"].Success)
+                    return $"https://avatars.githubusercontent.com/u/{noreplyMatch.Groups["id"].Value}?s=64";
+                return $"https://github.com/{Uri.EscapeDataString(noreplyMatch.Groups["login"].Value)}.png?size=64";
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(authorName) && Regex.IsMatch(authorName, @"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"))
+            return $"https://github.com/{Uri.EscapeDataString(authorName)}.png?size=64";
+
+        return null;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -128,7 +216,7 @@ public sealed class AutoBuildService(
                 return;
             }
 
-            await ExecuteBuildAsync(repoPath, latestTag, commitSha, cancellation);
+            await ExecuteBuildAsync(repoPath, latestTag, commitSha, isDevelopment: false, cancellation);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -145,8 +233,44 @@ public sealed class AutoBuildService(
         }
     }
 
-    private async Task ExecuteBuildAsync(string repoPath, string tag, string commitSha, CancellationToken cancellation)
+    private async Task RunDevelopBuildAsync(string commitSha, CancellationToken cancellation)
     {
+        if (!await syncLock.WaitAsync(0, cancellation)) return;
+        try
+        {
+            SetState("checking", $"Fetching {options.DevelopBranch} branch...", null);
+            var repoPath = options.ResolveRepoPath();
+            if (!Directory.Exists(repoPath))
+            {
+                SetState("error", null, $"Repository path not found: {repoPath}");
+                return;
+            }
+
+            await RunProcessAsync("git", ["fetch", options.RemoteName, options.DevelopBranch, "--prune"], repoPath, cancellation);
+            var fullSha = (await RunProcessAsync("git", ["rev-parse", "--verify", $"{commitSha}^{{commit}}"], repoPath, cancellation)).Trim();
+            var shortSha = fullSha.Length >= 8 ? fullSha[..8] : fullSha;
+            var versionTag = $"dev-{shortSha}";
+
+            await ExecuteBuildAsync(repoPath, versionTag, fullSha, isDevelopment: true, cancellation);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            SetState("idle", null, null);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Development build failed for commit {CommitSha}.", commitSha);
+            SetState("error", null, ex.Message);
+        }
+        finally
+        {
+            syncLock.Release();
+        }
+    }
+
+    private async Task ExecuteBuildAsync(string repoPath, string tag, string commitSha, bool isDevelopment, CancellationToken cancellation)
+    {
+        var channel = isDevelopment ? "dev" : "prod";
         var started = DateTimeOffset.UtcNow;
         var shortSha = commitSha.Length >= 8 ? commitSha[..8] : commitSha;
         var sanitizedTag = new string(tag.Select(ch => char.IsAsciiLetterOrDigit(ch) || ch is '.' or '_' or '-' ? ch : '-').ToArray());
@@ -158,7 +282,7 @@ public sealed class AutoBuildService(
         var stagingZip = Path.Combine(scratchRoot, $"{buildId}.zip");
         var logFile = Path.Combine(store.DataRoot, "staging", $"unity-{buildId}.log");
 
-        var run = new AutoBuildRun(tag, commitSha, "building", started, null, buildId, null);
+        var run = new AutoBuildRun(tag, commitSha, "building", started, null, buildId, null, channel);
         UpsertRun(run);
 
         try
@@ -177,19 +301,40 @@ public sealed class AutoBuildService(
             Directory.CreateDirectory(buildOutputDir);
             var exePath = Path.Combine(buildOutputDir, "TheyTookNothing.exe");
 
-            SetState("building", $"Building {tag} with Unity ({options.BuildTarget})...", null);
-            await RunProcessAsync(
-                unityExe,
-                [
-                    "-batchmode",
-                    "-quit",
-                    "-nographics",
-                    "-projectPath", worktreeDir,
-                    "-buildWindows64Player", exePath,
-                    "-logFile", logFile
-                ],
-                worktreeDir,
-                cancellation);
+            if (isDevelopment)
+            {
+                WriteDevelopmentBuildScript(worktreeDir);
+                SetState("building", $"Building {tag} (Development Build) with Unity ({options.BuildTarget})...", null);
+                await RunProcessAsync(
+                    unityExe,
+                    [
+                        "-batchmode",
+                        "-quit",
+                        "-nographics",
+                        "-projectPath", worktreeDir,
+                        "-executeMethod", "__UnityCollectorDevBuild.Build",
+                        "-collectorBuildOutput", exePath,
+                        "-logFile", logFile
+                    ],
+                    worktreeDir,
+                    cancellation);
+            }
+            else
+            {
+                SetState("building", $"Building {tag} with Unity ({options.BuildTarget})...", null);
+                await RunProcessAsync(
+                    unityExe,
+                    [
+                        "-batchmode",
+                        "-quit",
+                        "-nographics",
+                        "-projectPath", worktreeDir,
+                        "-buildWindows64Player", exePath,
+                        "-logFile", logFile
+                    ],
+                    worktreeDir,
+                    cancellation);
+            }
 
             if (!File.Exists(exePath))
                 throw new InvalidOperationException($"Unity build finished but output executable was not found at {exePath}.");
@@ -212,7 +357,8 @@ public sealed class AutoBuildService(
                 $"{options.ProjectId}-{sanitizedTag}-{shortSha}.zip",
                 fileInfo.Length,
                 sha256,
-                DateTimeOffset.UtcNow);
+                DateTimeOffset.UtcNow,
+                channel);
 
             SetState("building", $"Registering {tag} in Collector...", null);
             await store.SaveBuildFromFileAsync(buildInfo, stagingZip, cancellation);
@@ -252,6 +398,49 @@ public sealed class AutoBuildService(
             try { if (Directory.Exists(buildOutputDir)) Directory.Delete(buildOutputDir, true); } catch { }
             try { if (File.Exists(stagingZip)) File.Delete(stagingZip); } catch { }
         }
+    }
+
+    private static void WriteDevelopmentBuildScript(string projectPath)
+    {
+        var editorDir = Path.Combine(projectPath, "Assets", "Editor");
+        Directory.CreateDirectory(editorDir);
+        var scriptPath = Path.Combine(editorDir, "__UnityCollectorDevBuild.cs");
+        const string source = """
+using System;
+using System.Linq;
+using UnityEditor;
+using UnityEditor.Build.Reporting;
+
+public static class __UnityCollectorDevBuild
+{
+    public static void Build()
+    {
+        var args = Environment.GetCommandLineArgs();
+        var outIdx = Array.IndexOf(args, "-collectorBuildOutput");
+        if (outIdx < 0 || outIdx + 1 >= args.Length)
+            throw new InvalidOperationException("Missing -collectorBuildOutput argument.");
+
+        var outputPath = args[outIdx + 1];
+        var scenes = EditorBuildSettings.scenes
+            .Where(s => s.enabled)
+            .Select(s => s.path)
+            .ToArray();
+
+        var buildOptions = new BuildPlayerOptions
+        {
+            scenes = scenes,
+            locationPathName = outputPath,
+            target = BuildTarget.StandaloneWindows64,
+            options = BuildOptions.Development | BuildOptions.AllowDebugging
+        };
+
+        var report = BuildPipeline.BuildPlayer(buildOptions);
+        if (report.summary.result != BuildResult.Succeeded)
+            throw new Exception($"Development build failed: {report.summary.result} ({report.summary.totalErrors} errors)");
+    }
+}
+""";
+        File.WriteAllText(scriptPath, source);
     }
 
     private static void StampBundleVersion(string projectPath, string version)

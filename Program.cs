@@ -221,6 +221,21 @@ app.MapPost("/api/v1/autobuild/sync", (HttpRequest request, AutoBuildService aut
     var started = autoBuild.TriggerSync(force);
     return Results.Accepted(value: new { started, status = autoBuild.GetStatus() });
 });
+app.MapGet("/api/v1/autobuild/develop/commits", async (HttpRequest request, AutoBuildService autoBuild, CancellationToken cancellation) =>
+{
+    var limit = QueryNumber(request, "limit", 30, 100);
+    if (limit == 0) throw new ApiException(400, "invalid_query", "limit must be positive.");
+    var refresh = string.Equals(request.Query["refresh"].ToString(), "true", StringComparison.OrdinalIgnoreCase);
+    var commits = await autoBuild.GetDevelopCommitsAsync(limit, refresh, cancellation);
+    return Results.Ok(new { branch = autoBuild.GetStatus().DevelopBranch, commits });
+});
+app.MapPost("/api/v1/autobuild/develop/build", async (HttpRequest request, AutoBuildService autoBuild, CancellationToken cancellation) =>
+{
+    var body = await JsonSerializer.DeserializeAsync<DevelopBuildRequest>(request.Body, Contract.Json, cancellation)
+        ?? throw new ApiException(400, "invalid_body", "Expected JSON body with commit_sha.");
+    var started = autoBuild.TriggerDevelopBuild(body.CommitSha);
+    return Results.Accepted(value: new { started, status = autoBuild.GetStatus() });
+});
 app.MapGet("/api/v1/dashboard/layout", async (HttpRequest request, FileStore store, CancellationToken cancellation) =>
 {
     var project = QueryId(request, "project_id")!;

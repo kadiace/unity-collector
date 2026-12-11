@@ -63,7 +63,7 @@ public sealed record Batch(string ProjectId, string BuildId,
 
 public sealed record BuildInfo(string ProjectId, string Version, string BuildId,
     string GitCommitSha, string FileName, long SizeBytes, string Sha256,
-    DateTimeOffset UploadedUtc);
+    DateTimeOffset UploadedUtc, string Channel = "prod");
 
 public sealed class AutoBuildOptions
 {
@@ -72,6 +72,7 @@ public sealed class AutoBuildOptions
     public string RepoPath { get; set; } = "~/unity/vanishing-mansion-epic-jungle";
     public string RemoteName { get; set; } = "origin";
     public string Branch { get; set; } = "master";
+    public string DevelopBranch { get; set; } = "develop";
     public string TagPrefix { get; set; } = "v";
     public int PollIntervalSeconds { get; set; } = 120;
     public string UnityEditorPath { get; set; } = "";
@@ -92,7 +93,8 @@ public sealed record AutoBuildRun(
     DateTimeOffset StartedUtc,
     DateTimeOffset? FinishedUtc,
     string? BuildId,
-    string? Error);
+    string? Error,
+    string Channel = "prod");
 
 public sealed record AutoBuildStatus(
     bool Enabled,
@@ -100,6 +102,7 @@ public sealed record AutoBuildStatus(
     string ProjectId,
     string RepoPath,
     string Branch,
+    string DevelopBranch,
     string TagPrefix,
     int PollIntervalSeconds,
     DateTimeOffset? LastCheckedUtc,
@@ -108,6 +111,17 @@ public sealed record AutoBuildStatus(
     string? ActiveStep,
     string? LastError,
     AutoBuildRun[] RecentRuns);
+
+public sealed record DevelopCommit(
+    string Sha,
+    string ShortSha,
+    string Message,
+    string AuthorName,
+    string AuthorEmail,
+    string? AuthorAvatarUrl,
+    DateTimeOffset AuthoredUtc);
+
+public sealed record DevelopBuildRequest(string CommitSha);
 
 public sealed class ApiException(int status, string code, string message) : Exception(message)
 {
