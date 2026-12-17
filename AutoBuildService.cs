@@ -178,15 +178,23 @@ public sealed class AutoBuildService(
             await RunProcessAsync("git", ["fetch", options.RemoteName, "--tags", "--prune"], repoPath, cancellation);
 
             var remoteRef = $"{options.RemoteName}/{options.Branch}";
-            var tagPattern = $"{options.TagPrefix}*";
+            var tagPrefix = options.TagPrefix ?? "";
+            var tagPattern = string.IsNullOrEmpty(tagPrefix) ? "*" : $"{tagPrefix}*";
             var tagOutput = await RunProcessAsync(
                 "git",
                 ["tag", "--merged", remoteRef, "--list", tagPattern, "--sort=-v:refname"],
                 repoPath,
                 cancellation);
 
+            var versionRegex = new Regex($"^{Regex.Escape(tagPrefix)}(\\d+)\\.(\\d+)\\.(\\d+)$", RegexOptions.CultureInvariant);
             var latestTag = tagOutput
                 .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(t => (Tag: t, Match: versionRegex.Match(t)))
+                .Where(x => x.Match.Success)
+                .OrderByDescending(x => int.Parse(x.Match.Groups[1].Value))
+                .ThenByDescending(x => int.Parse(x.Match.Groups[2].Value))
+                .ThenByDescending(x => int.Parse(x.Match.Groups[3].Value))
+                .Select(x => x.Tag)
                 .FirstOrDefault();
 
             lock (stateLock)
@@ -338,6 +346,12 @@ public sealed class AutoBuildService(
 
             if (!File.Exists(exePath))
                 throw new InvalidOperationException($"Unity build finished but output executable was not found at {exePath}.");
+
+            if (!string.IsNullOrWhiteSpace(options.SteamAppId))
+            {
+                var steamAppIdPath = Path.Combine(buildOutputDir, "steam_appid.txt");
+                await File.WriteAllTextAsync(steamAppIdPath, options.SteamAppId.Trim(), new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellation);
+            }
 
             SetState("building", $"Compressing {tag} build artifact...", null);
             ZipFile.CreateFromDirectory(buildOutputDir, stagingZip, CompressionLevel.Optimal, includeBaseDirectory: false);

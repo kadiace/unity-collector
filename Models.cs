@@ -73,10 +73,11 @@ public sealed class AutoBuildOptions
     public string RemoteName { get; set; } = "origin";
     public string Branch { get; set; } = "master";
     public string DevelopBranch { get; set; } = "develop";
-    public string TagPrefix { get; set; } = "v";
+    public string TagPrefix { get; set; } = "";
     public int PollIntervalSeconds { get; set; } = 120;
     public string UnityEditorPath { get; set; } = "";
     public string BuildTarget { get; set; } = "Win64";
+    public string SteamAppId { get; set; } = "5894010";
 
     public string ResolveRepoPath()
     {
