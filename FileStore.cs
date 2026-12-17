@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,6 +11,9 @@ public sealed class FileStore : IDisposable
     private readonly string root;
     private readonly FileStream ownership;
     private readonly SemaphoreSlim writer = new(1, 1);
+    private ConcurrentDictionary<string, Batch>? batchCache;
+    private ConcurrentDictionary<string, Batch> BatchCache =>
+        LazyInitializer.EnsureInitialized(ref batchCache, () => new(StringComparer.OrdinalIgnoreCase));
     private readonly long maxStorageBytes;
     private long storedBytes;
 
@@ -107,6 +111,7 @@ public sealed class FileStore : IDisposable
                     output.Flush(true);
                 }
                 File.Move(temporary, destination);
+                BatchCache[destination] = batch;
                 storedBytes += payload.LongLength;
             }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
@@ -197,22 +202,55 @@ public sealed class FileStore : IDisposable
 
     public async IAsyncEnumerable<Batch> Batches(string? project, [EnumeratorCancellation] CancellationToken cancellation)
     {
+        var cache = BatchCache;
         var pattern = project is null ? "*.json" : Hash(project) + "-*.json";
         foreach (var file in Directory.EnumerateFiles(Path.Combine(root, "batches"), pattern))
-            yield return await Read<Batch>(file, cancellation);
+        {
+            if (cache.TryGetValue(file, out var cached))
+            {
+                yield return cached;
+                continue;
+            }
+            var loaded = await Read<Batch>(file, cancellation);
+            cache[file] = loaded;
+            yield return loaded;
+        }
         var logsRoot = project is null ? Path.Combine(root, "logs") : Path.Combine(root, "logs", Segment(project));
         if (!Directory.Exists(logsRoot)) yield break;
+
+        var uncached = new List<string>();
         foreach (var file in Directory.EnumerateFiles(logsRoot, "*.jsonl", SearchOption.AllDirectories))
         {
-            var payload = await File.ReadAllBytesAsync(file, cancellation);
+            if (cache.TryGetValue(file, out var cached))
+                yield return cached;
+            else
+                uncached.Add(file);
+        }
+
+        if (uncached.Count == 0) yield break;
+
+        var newlyLoaded = new ConcurrentBag<Batch>();
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount * 2, 4, 32),
+            CancellationToken = cancellation
+        };
+        await Parallel.ForEachAsync(uncached, parallelOptions, async (file, ct) =>
+        {
+            var payload = await File.ReadAllBytesAsync(file, ct);
             var logs = new List<LogRecord>();
             using var lines = new StringReader(new UTF8Encoding(false, true).GetString(payload));
             while (lines.ReadLine() is { } line) logs.Add(JsonSerializer.Deserialize<LogRecord>(line, Contract.Json)!);
             var first = logs[0];
             var batchId = DecodeIdentifier(Path.GetFileNameWithoutExtension(file));
-            yield return new(first.ProjectId, first.BuildId, batchId,
+            var batch = new Batch(first.ProjectId, first.BuildId, batchId,
                 Convert.ToHexStringLower(SHA256.HashData(payload)), File.GetLastWriteTimeUtc(file), logs.ToArray());
-        }
+            cache[file] = batch;
+            newlyLoaded.Add(batch);
+        });
+
+        foreach (var batch in newlyLoaded)
+            yield return batch;
     }
 
     public async Task<List<BuildInfo>> Builds(string? project, CancellationToken cancellation)
